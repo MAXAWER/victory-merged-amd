@@ -564,6 +564,11 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// (Local) The title's image: where it begins and its size (0 until known).
+pub(crate) fn title_image() -> (usize, usize) {
+    (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

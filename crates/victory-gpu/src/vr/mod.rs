@@ -49,8 +49,12 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::{Host, transition};
 
+mod arms;
 pub(crate) mod camera;
 mod emu;
+mod hunt;
+mod own;
+mod trap;
 mod glove;
 mod hands;
 mod json;
@@ -213,6 +217,19 @@ fn view_is(up: f32) {
     VIEW_UP.store(up.max(0.0).to_bits(), Relaxed);
 }
 
+/// The headset's eyes' own views: for each eye the tangents of its left,
+/// right, top and bottom edges (left and top below zero), as the headset
+/// says them.
+static EYES_SEEN: std::sync::Mutex<Option<[[f32; 4]; 2]>> = std::sync::Mutex::new(None);
+
+fn eyes_are(tangents: [[f32; 4]; 2]) {
+    *EYES_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(tangents);
+}
+
+pub(super) fn eyes_seen() -> Option<[[f32; 4]; 2]> {
+    *EYES_SEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The frame shown larger (`by` over 1) or smaller.
 fn size_picture(by: f32) -> f32 {
     let angle = (picture(mode()) * by).clamp(20f32.to_radians(), 140f32.to_radians());
@@ -235,6 +252,8 @@ pub(crate) enum Held {
     Controller,
     /// The player's hand.
     Hand,
+    /// Nothing: in first person the character's own arms are there.
+    Own,
 }
 
 /// 0 by the way of looking (the controller while watching, the hand where
@@ -252,6 +271,7 @@ pub(crate) fn held() -> Held {
         HELD.store(h, Relaxed);
     }
     match (h, mode()) {
+        (0, _) if camera::on() => Held::Own,
         (1, _) | (0, Mode::Immersive) => Held::Hand,
         _ => Held::Controller,
     }
@@ -384,9 +404,19 @@ impl Pad {
     pub const RIGHT_SHOULDER: u32 = 1 << 7;
     pub const LEFT_STICK: u32 = 1 << 8;
     pub const RIGHT_STICK: u32 = 1 << 9;
+    pub const UP: u32 = 1 << 10;
+    pub const DOWN: u32 = 1 << 11;
+    pub const LEFT: u32 = 1 << 12;
+    pub const RIGHT: u32 = 1 << 13;
 }
 
 static PAD: Mutex<Option<Pad>> = Mutex::new(None);
+
+/// Whether the character is in a vehicle now (the title's camera follows a
+/// thing that is not a character), headset or none.
+pub fn driving() -> bool {
+    own::driving()
+}
 
 /// What the headset's controllers hold of the title's pad now; `None`
 /// without the headset mode or before it has started.
@@ -413,6 +443,12 @@ struct HandIn {
     a: bool,
     b: bool,
     stick_click: bool,
+    /// The thumb's place is a touchpad (a Vive wand's), not a stick: it
+    /// says where the thumb is only while it touches, and its click is a
+    /// button of its own by where it is pressed.
+    touchpad: bool,
+    /// The thumb touches the stick or the pad.
+    touched: bool,
 }
 
 impl Default for HandIn {
@@ -428,6 +464,8 @@ impl Default for HandIn {
             a: false,
             b: false,
             stick_click: false,
+            touchpad: false,
+            touched: false,
         }
     }
 }
@@ -729,6 +767,8 @@ struct Slot {
     serial: u64,
     /// Our drawing fence's value at which we are done reading it.
     busy_until: u64,
+    /// In first person: the head this frame was drawn from.
+    view: Option<camera::Drawn>,
 }
 
 #[derive(Default)]
@@ -757,6 +797,8 @@ struct Snap {
     colour_format: DXGI_FORMAT,
     depth: Option<(ID3D12Resource, DepthKind)>,
     aspect: f32,
+    /// In first person: the head this frame was drawn from.
+    view: Option<camera::Drawn>,
 }
 
 /// For our frame that will signal `value` on `fence`: the newest snapshot the
@@ -783,6 +825,7 @@ fn snap_for_drawing(value: u64, fence: &ID3D12Fence) -> Option<Snap> {
         colour_format,
         depth: slot.has_depth.then(|| slot.depth.as_ref().map(|(d, kind, _)| (d.clone(), *kind))).flatten(),
         aspect: size.0 as f32 / size.1.max(1) as f32,
+        view: slot.view,
     })
 }
 
@@ -878,6 +921,7 @@ pub(crate) fn frame(host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12
         }
     }
     slot.serial = serial;
+    slot.view = camera::drawn();
     snaps.pending = Some(serial);
     let now = depth.as_ref().map(|(_, kind, size)| (*kind, *size));
     if now != snaps.depth_said {

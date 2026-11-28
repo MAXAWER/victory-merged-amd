@@ -62,21 +62,31 @@ const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+/// Sticks: W/A/S/D left, I/J/K/L and the mouse right; triggers Z and C and
+/// the mouse's buttons, and in a vehicle S and W (the pedals).
+/// (Local) Beside the buttons' own letters, the keys of the title's own
+/// games on a PC: Shift runs (A), Space jumps (X), R reloads (B), F gets in
+/// and out (Y), Ctrl is the left stick pressed, M the map (View).
+const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (0x1B, MENU), // Esc
+    (b'P', MENU),
     (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
+    (b'M', VIEW),
+    (0x0D, A), // Enter
+    (0x10, A), // Shift
+    (0x08, B), // Backspace
+    (b'R', B),
     (b'X', X),
+    (0x20, X), // Space
     (b'Y', Y),
+    (b'F', Y),
     (0x26, UP), // arrows
     (0x28, DOWN),
     (0x25, LEFT),
     (0x27, RIGHT),
     (b'Q', LEFT_SHOULDER),
     (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
+    (0x11, LEFT_STICK), // Ctrl
     (b'H', RIGHT_STICK),
 ];
 
@@ -138,21 +148,155 @@ fn mouse() -> Mouse {
     }
 }
 
+/// (Local) The mouse as the stand-in pad's right stick: the view is to turn
+/// as far as the mouse went.
+///
+/// The title takes the stick as a speed: it reads it once a frame of its
+/// own, and turns the view by that speed for the frame's time. A stick
+/// that says how fast the mouse moves at the moment (as it was: smoothed
+/// over readings 8 ms apart) is looked at once in a frame: at 14 frames a
+/// second most of a quick move is over between two looks and turns
+/// nothing, and what the smoothing still holds goes on turning the view
+/// after the hand has stopped.
+///
+/// So what the mouse went is kept as a debt (pixels each way), and the
+/// stick shown is the speed that pays the debt in one frame of the title's
+/// (measured: how long its frames are now). What the title read of it is
+/// taken off the debt when the frame is over; a debt of more than a third
+/// of a second at the stick's end is forgotten (a hand cannot be caught up
+/// with for long).
+#[derive(Default)]
+struct Aim {
+    debt: [f32; 2],
+    shown: [f32; 2],
+    /// What the title read of the stick in the frame that runs.
+    read: Option<[f32; 2]>,
+    frame: u64,
+    /// When the title's frame last changed (seconds), and how long its
+    /// frames are (0: none seen yet).
+    since: f64,
+    span: f32,
+}
+
+/// Pixels a second that are the stick at its end (as before: 8 a reading).
+const AIM_FULL: f32 = 1000.0;
+/// The most debt kept, in seconds of the stick at its end: a hand that went
+/// further than the title can turn in that long is not caught up with (it
+/// would turn on long after the hand stopped).
+const AIM_DEBT: f32 = 0.6;
+
+impl Aim {
+    /// The mouse went `by` pixels since the last call; the title's frame
+    /// count and the time now. The stick to show, -1 to 1 each way.
+    fn moved(&mut self, by: [f32; 2], frame: u64, now: f64) -> [f32; 2] {
+        if self.span == 0.0 {
+            (self.span, self.since, self.frame) = (1.0 / 60.0, now, frame);
+        }
+        for k in 0..2 {
+            self.debt[k] += by[k];
+        }
+        let turned = frame != self.frame;
+        let took = (now - self.since) as f32;
+        // No frame of the title's for a quarter of a second while the mouse
+        // is read (its count stands): what is shown is taken as read all
+        // that time.
+        let stale = !turned && took > 0.25;
+        if turned || stale {
+            // How long the title's frames are: from frames that follow one
+            // another while the mouse is read. A frame seen after a pause in
+            // the reading (the mouse let go, nothing fed) says nothing of it:
+            // counted, it made the next frames' stick too small (the debt was
+            // paid for turns the title never made: run vrb1's 20 px).
+            if turned && took > 0.002 && took <= 0.25 {
+                self.span += (took.max(1.0 / 240.0) - self.span) * 0.3;
+            }
+            let (read, time) = if stale { (self.shown, took) } else { (self.read.unwrap_or([0.0; 2]), self.span) };
+            self.read = None;
+            for k in 0..2 {
+                let paid = read[k] * AIM_FULL * time;
+                // Paid off, never past nothing.
+                self.debt[k] = if self.debt[k] >= 0.0 { (self.debt[k] - paid.max(0.0)).max(0.0) } else { (self.debt[k] - paid.min(0.0)).min(0.0) };
+                self.debt[k] = self.debt[k].clamp(-AIM_FULL * AIM_DEBT, AIM_FULL * AIM_DEBT);
+            }
+            (self.frame, self.since) = (frame, now);
+        }
+        // The stick that pays the debt in a frame, no longer than one (the
+        // title takes the stick's length to one: what it turns is then what
+        // is paid).
+        let mut shown = self.debt.map(|d| d / (AIM_FULL * self.span));
+        let length = shown[0].hypot(shown[1]);
+        if length > 1.0 {
+            shown = shown.map(|v| v / length);
+        }
+        self.shown = shown;
+        self.shown
+    }
+
+    /// The title has read the pad.
+    fn was_read(&mut self) {
+        self.read = Some(self.shown);
+    }
+
+    fn forget(&mut self) {
+        (self.debt, self.shown, self.read) = ([0.0; 2], [0.0; 2], None);
+    }
+}
+
+static AIM: Mutex<Aim> = Mutex::new(Aim { debt: [0.0; 2], shown: [0.0; 2], read: None, frame: 0, since: 0.0, span: 0.0 });
+
+/// The stick shown past the title's own dead zone, so that what the title
+/// makes of it is the stick wanted (`VICTORY_MOUSE_DEAD`, 0.25 where nothing
+/// is said).
+///
+/// Read in the title's code (the pad's update at +0x7a4150, the zone at
+/// +0x1fede0): the right stick's zone is radial, on the stick's length, its
+/// inner radius 0.25 and its outer band none (+0x617c040, the pad's
+/// constructor +0x5b15fe0); a stick of length m comes out of it as
+/// (m - 0.25) / 0.75 the same way, and nothing at all below 0.25. Pushed
+/// past it axis by axis (as it was, by 0.15) the two axes coupled and small
+/// moves came out as nothing: 3 and 20 px turned nothing in run vrb1.
+fn past_dead(stick: [f32; 2], dead: f32) -> [f32; 2] {
+    let length = stick[0].hypot(stick[1]);
+    if length < 0.002 || !length.is_finite() {
+        return [0.0; 2];
+    }
+    let k = (dead + (1.0 - dead) * length.min(1.0)) / length;
+    stick.map(|v| v * k)
+}
+
+/// Whether the character is in a vehicle (W and S are the pedals then).
+fn driving() -> bool {
+    #[cfg(windows)]
+    {
+        static ASKED: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_KEYS_DRIVE").is_none_or(|v| v != "0"));
+        *ASKED && victory_gpu::vr::driving()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn fallback(keys: &[KeyState], mouse: Mouse) -> PadState {
-    let on = |vk: u8| {
+    fallback_in(keys, mouse, driving())
+}
+
+fn fallback_in(keys: &[KeyState], mouse: Mouse, driving: bool) -> PadState {
+    let on = |vk: u8| -> f32 {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
         } else {
             0.0
         }
     };
+    let pedal = |vk: u8| -> f32 { if driving { on(vk) } else { 0.0 } };
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: f32::max(on(b'Z'), f32::from(u8::from(mouse.right))),
-        right_trigger: f32::max(on(b'C'), f32::from(u8::from(mouse.left))),
+        left_trigger: on(b'Z').max(f32::from(u8::from(mouse.right))).max(pedal(b'S')),
+        right_trigger: on(b'C').max(f32::from(u8::from(mouse.left))).max(pedal(b'W')),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: (on(b'L') - on(b'J') + mouse.x).clamp(-1.0, 1.0),
@@ -167,7 +311,7 @@ fn headset() -> Option<PadState> {
     {
         use victory_gpu::vr::Pad;
         let pad = victory_gpu::vr::pad()?;
-        const BITS: [(u32, u32); 10] = [
+        const BITS: [(u32, u32); 14] = [
             (Pad::A, A),
             (Pad::B, B),
             (Pad::X, X),
@@ -178,6 +322,10 @@ fn headset() -> Option<PadState> {
             (Pad::RIGHT_SHOULDER, RIGHT_SHOULDER),
             (Pad::LEFT_STICK, LEFT_STICK),
             (Pad::RIGHT_STICK, RIGHT_STICK),
+            (Pad::UP, UP),
+            (Pad::DOWN, DOWN),
+            (Pad::LEFT, LEFT),
+            (Pad::RIGHT, RIGHT),
         ];
         Some(PadState {
             buttons: BITS.iter().filter(|(theirs, _)| pad.buttons & theirs != 0).fold(0, |all, (_, ours)| all | ours),
@@ -710,6 +858,9 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
+    if kind & GAMEPAD_KIND != 0 {
+        AIM.lock().unwrap_or_else(PoisonError::into_inner).was_read();
+    }
     hand(out, found)
 }
 
@@ -1386,6 +1537,18 @@ mod host {
                     let whole = text.rfind('\n').map_or(0, |at| at + 1);
                     feed.offset += whole as u64;
                     for line in text[..whole].lines() {
+                        // `Mouse:<dx>,<dy>,<count>,<gap ms>`: the mouse goes
+                        // that many pixels, that many times, so far apart.
+                        if let Some(moves) = line.strip_prefix("Mouse:") {
+                            let v: Vec<f32> = moves.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            if let [dx, dy, count, gap] = v[..] {
+                                let mut fed = MOUSE_FEED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                for i in 0..(count.clamp(1.0, 2000.0) as u32) {
+                                    fed.0.push((now + Duration::from_secs_f64(f64::from(i) * f64::from(gap.max(0.0)) / 1000.0), [dx, dy]));
+                                }
+                            }
+                            continue;
+                        }
                         let (key, hold) = match line.split_once(':') {
                             Some((key, secs)) => (
                                 key,
@@ -1403,6 +1566,12 @@ mod host {
         feed.held.retain(|&(until, _)| until > now);
         feed.held.iter().map(|&(_, vk)| vk).collect()
     }
+
+    /// Debugging aid: the mouse's moves said in `VICTORY_KEYS_FILE` and not
+    /// made yet (when, how far), and until when the mouse is theirs (two
+    /// seconds past the last: the debt is paid meanwhile).
+    #[allow(clippy::type_complexity)]
+    static MOUSE_FEED: std::sync::Mutex<(Vec<(Instant, [f32; 2])>, Option<Instant>)> = std::sync::Mutex::new((Vec::new(), None));
 
     /// (Neptune) The mouse for the stand-in pad. The pointer is the user's
     /// own, and gives the pad nothing, until a click on the picture (or F9)
@@ -1454,11 +1623,37 @@ mod host {
             std::sync::Mutex::new(Held { taken: false, f9: false, fresh: true, left: false, click: false, x: 0.0, y: 0.0 });
         static SCALE: std::sync::LazyLock<f32> =
             std::sync::LazyLock::new(|| std::env::var("VICTORY_MOUSE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1.0));
+        static DEAD: std::sync::LazyLock<f32> =
+            std::sync::LazyLock::new(|| std::env::var("VICTORY_MOUSE_DEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.25f32).clamp(0.0, 0.6));
+        {
+            // Moves said in the keys' file are the mouse's, focus or none.
+            let mut fed = MOUSE_FEED.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let mut by = [0.0f32; 2];
+            fed.0.retain(|(due, d)| {
+                if *due <= now {
+                    by[0] += d[0];
+                    by[1] += d[1];
+                    false
+                } else {
+                    true
+                }
+            });
+            if by != [0.0; 2] || !fed.0.is_empty() {
+                fed.1 = Some(now + Duration::from_secs(2));
+            }
+            if fed.1.is_some_and(|until| until > now) {
+                let shown = super::AIM.lock().unwrap_or_else(|e| e.into_inner()).moved(by, victory_gpu::frames_begun(), super::START.elapsed().as_secs_f64());
+                let [x, y] = super::past_dead(shown, *DEAD);
+                return Mouse { left: false, right: false, x, y: -y };
+            }
+        }
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         if !focused() {
             (held.taken, held.fresh, held.x, held.y) = (false, true, 0.0, 0.0);
             (held.left, held.click) = (false, false);
             TAKEN.store(false, Relaxed);
+            super::AIM.lock().unwrap_or_else(|e| e.into_inner()).forget();
             return Mouse::default();
         }
         // SAFETY: plain queries, a pointer move inside our own window, and our
@@ -1467,6 +1662,7 @@ mod host {
             let f9 = GetAsyncKeyState(0x78) < 0;
             if f9 && !held.f9 {
                 (held.taken, held.fresh, held.x, held.y) = (!held.taken, true, 0.0, 0.0);
+                super::AIM.lock().unwrap_or_else(|e| e.into_inner()).forget();
             }
             held.f9 = f9;
             let hwnd = GetForegroundWindow();
@@ -1505,11 +1701,12 @@ mod host {
             let (dx, dy) = if held.fresh { (0, 0) } else { (at.x - middle.0, at.y - middle.1) };
             held.fresh = false;
             SetCursorPos(middle.0, middle.1);
-            // About 8 pixels a reading (1000 a second) is the stick at its end.
-            const GAIN: f32 = 0.025;
-            held.x = held.x * 0.8 + dx as f32 * GAIN * *SCALE;
-            held.y = held.y * 0.8 + dy as f32 * GAIN * *SCALE;
-            Mouse { left, right, x: held.x.clamp(-1.0, 1.0), y: (-held.y).clamp(-1.0, 1.0) }
+            // What it went is a debt the stick pays ([`super::Aim`]).
+            let shown =
+                super::AIM.lock().unwrap_or_else(|e| e.into_inner()).moved([dx as f32 * *SCALE, dy as f32 * *SCALE], victory_gpu::frames_begun(), super::START.elapsed().as_secs_f64());
+            let [x, y] = super::past_dead(shown, *DEAD);
+            (held.x, held.y) = (x, y);
+            Mouse { left, right, x, y: -y }
         }
     }
 
@@ -1548,6 +1745,122 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// A title that reads the pad at each frame's start and turns the view
+    /// by the stick for the frame's time: how far it turned for a mouse
+    /// that went `moves` (seconds, pixels), and for how long the stick
+    /// stayed off the middle after the last move.
+    fn turned(frame: f64, moves: &[(f64, f32)]) -> (f32, f64) {
+        let mut aim = super::Aim::default();
+        let (mut went, mut last_push, mut count) = (0.0f32, 0.0f64, 0u64);
+        let end = moves.last().map_or(0.0, |m| m.0);
+        let mut next_frame = 0.0;
+        let mut t = 0.0;
+        while t < end + 2.0 {
+            let by: f32 = moves.iter().filter(|m| m.0 >= t && m.0 < t + 0.008).map(|m| m.1).sum();
+            if t >= next_frame {
+                count += 1;
+                next_frame += frame;
+                // The title's frame begins: it reads what was shown last,
+                // through its own dead zone.
+                aim.was_read();
+                went += titles_zone(super::past_dead(aim.shown, 0.25))[0] * super::AIM_FULL * frame as f32;
+            }
+            let shown = aim.moved([by, 0.0], count, t);
+            if shown[0].abs() > 0.002 {
+                last_push = t;
+            }
+            t += 0.008;
+        }
+        (went, last_push - end)
+    }
+
+    #[test]
+    fn the_mouse_turns_the_view_as_far_as_it_went() {
+        // 14 frames a second, as in the town: a flick of 200 pixels in 24 ms,
+        // wherever in a frame it falls.
+        for start in [0.501, 0.52, 0.55, 0.569] {
+            let (went, tail) = turned(1.0 / 14.0, &[(start, 70.0), (start + 0.008, 70.0), (start + 0.016, 60.0)]);
+            assert!((went - 200.0).abs() < 30.0, "a flick at {start}: {went}");
+            assert!(tail < 0.45, "the stick stayed off the middle {tail} s after the flick at {start}");
+        }
+        // A slow drag, 3 pixels every 8 ms for a second: all of it.
+        let slow: Vec<(f64, f32)> = (0..125).map(|i| (0.5 + i as f64 * 0.008, 3.0)).collect();
+        let (went, tail) = turned(1.0 / 14.0, &slow);
+        assert!((went - 375.0).abs() < 40.0, "a slow drag: {went}");
+        assert!(tail < 0.2, "{tail}");
+        // At 60 frames a second too, and a move too small for the old way is not lost.
+        let (went, _) = turned(1.0 / 60.0, &[(0.5, 4.0)]);
+        assert!((went - 4.0).abs() < 1.5, "four pixels: {went}");
+        // More than a hand can ask for is not paid for long: a wild sweep ends.
+        let (_, tail) = turned(1.0 / 14.0, &[(0.5, 5000.0)]);
+        assert!(tail < 0.8, "{tail}");
+    }
+
+    #[test]
+    fn a_pause_in_the_reading_does_not_shrink_the_next_move() {
+        // The mouse read only around its moves (as when fed, or taken again):
+        // a frame seen after a second and a half of nothing.
+        let mut aim = super::Aim::default();
+        let frame = 1.0 / 12.0;
+        let (mut count, mut went) = (0u64, 0.0f32);
+        let mut next = 0.0;
+        let mut t = 0.0;
+        let windows = [(0.0, 0.5), (2.0, 4.0)];
+        while t < 4.0 {
+            if t >= next {
+                count += 1;
+                next += frame;
+                aim.was_read();
+                if t >= 2.0 {
+                    went += titles_zone(super::past_dead(aim.shown, 0.25))[0] * super::AIM_FULL * frame as f32;
+                }
+            }
+            if windows.iter().any(|(a, b)| t >= *a && t < *b) {
+                let by = if (2.1..2.108).contains(&t) { 20.0 } else { 0.0 };
+                aim.moved([by, 0.0], count, t);
+            }
+            t += 0.008;
+        }
+        assert!((went - 20.0).abs() < 3.0, "20 px after a pause turned {went} px' worth");
+    }
+
+    /// The title's own dead zone for the right stick (+0x1fede0, inner 0.25,
+    /// outer 0): radial, on the stick's length.
+    fn titles_zone(stick: [f32; 2]) -> [f32; 2] {
+        let (inner, outer) = (0.25f32, 0.0f32);
+        let length = stick[0].hypot(stick[1]);
+        if inner > length {
+            return [0.0; 2];
+        }
+        let t = ((length - inner) / (1.0 - (inner + outer))).clamp(0.0, 1.0);
+        stick.map(|v| v * t / length)
+    }
+
+    #[test]
+    fn what_the_title_makes_of_the_stick_is_the_stick_wanted() {
+        for (x, y) in [(0.01f32, 0.0f32), (0.1, 0.0), (0.0, -0.3), (0.5, 0.5), (-0.6, 0.8), (0.02, 0.001), (1.0, 0.0)] {
+            let got = titles_zone(super::past_dead([x, y], 0.25));
+            assert!((got[0] - x).abs() < 1e-5 && (got[1] - y).abs() < 1e-5, "({x}, {y}) came out as {got:?}");
+        }
+        // A pure sideways move stays sideways.
+        assert_eq!(titles_zone(super::past_dead([0.3, 0.0], 0.25))[1], 0.0);
+        assert_eq!(super::past_dead([0.0, 0.0], 0.25), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn w_and_s_are_the_pedals_in_a_vehicle_only() {
+        let key = |vk: u8| super::KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false };
+        let on_foot = super::fallback_in(&[key(b'W')], super::Mouse::default(), false);
+        assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
+        let driving = super::fallback_in(&[key(b'W')], super::Mouse::default(), true);
+        assert_eq!((driving.left_y, driving.right_trigger), (1.0, 1.0));
+        let braking = super::fallback_in(&[key(b'S')], super::Mouse::default(), true);
+        assert_eq!(braking.left_trigger, 1.0);
+        // Space jumps (X), Shift runs (A), F gets in (Y).
+        let keys = super::fallback_in(&[key(0x20), key(0x10), key(b'F')], super::Mouse::default(), false);
+        assert_eq!(keys.buttons, super::X | super::A | super::Y);
+    }
+
     use std::sync::Arc;
 
     use super::*;

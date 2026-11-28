@@ -3396,7 +3396,15 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            // A texture whose copy is made later shows the neutral texture
+            // meanwhile, not nothing: a null view reads zeros, black on the
+            // ground for a frame or two each time (~325 slots a second in
+            // town; VICTORY_LATER_NEUTRAL=0: null as before). `made` stays 0,
+            // so the texture pass serves the slot as before.
+            let neutral = later && !self.sampler && later_neutral() && is_texture_view(&view);
+            let kept = if neutral {
+                Some(neutral_for(&view, self.at(index)))
+            } else if later {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
@@ -3407,7 +3415,7 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
+            self.twin_made(index, !neutral && kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -4746,6 +4754,14 @@ fn keep_shown() -> u8 {
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+}
+
+/// Whether a texture slot whose copy is made later shows the neutral
+/// texture meanwhile (`VICTORY_LATER_NEUTRAL`, on where nothing is said;
+/// 0: a null view, which reads zeros: black).
+fn later_neutral() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LATER_NEUTRAL").is_none_or(|v| v != "0"))
 }
 
 /// Slots that showed a texture and were written with a view of another,

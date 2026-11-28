@@ -8,6 +8,8 @@
 # -VR           the headset mode over SteamVR (README.md, "The VR mod"): the picture for each eye, hands or controllers, the controllers as the pad, body trackers
 # -VRMode       3d (the frame as a relief around you, from its depth buffer), cinema (a flat screen in the room), immersive (the relief fixed to the head, the head turns the camera)
 # -VREmu        the headset mode with no headset: SteamVR's stand-in headset in a window and hands that move by themselves
+# -FP           with -VR: first person from the start (default in the headset mode; F11 turns it off and on)
+# -Trees        the exact fix for trees and palms dropping out (VICTORY_PORT_CONSTANTS_ORDER=1): costs frame rate, most in towns
 param(
     [string]$Game = "",
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
@@ -18,7 +20,9 @@ param(
     [hashtable]$More = @{},
     [switch]$VR,
     [ValidateSet('3d', 'cinema', 'immersive')][string]$VRMode = '3d',
-    [switch]$VREmu
+    [switch]$VREmu,
+    [switch]$FP,
+    [switch]$Trees
 )
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Game) {
@@ -40,6 +44,8 @@ $settings['VICTORY_CACHE_DIR'] = $Cache
 if ($Panel) { $settings['VICTORY_PANEL'] = '1' }
 if ($RayTracing) { $settings['VICTORY_BVH_BUILDER'] = '1'; $settings['VICTORY_RAYS_MISS'] = '0' }   # rays really traced
 if ($VR -or $VREmu) { $settings['VICTORY_VR'] = '1'; $settings['VICTORY_VR_MODE'] = $VRMode }
+if ($FP) { $settings['VICTORY_VR_FP'] = '1' }
+if ($Trees) { $settings['VICTORY_PORT_CONSTANTS_ORDER'] = '1' }
 function Stop-SteamVR {
     Get-Process vrmonitor, vrdashboard, vrwebhelper, steamvr_room_setup, vrcompositor, vrserver -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2

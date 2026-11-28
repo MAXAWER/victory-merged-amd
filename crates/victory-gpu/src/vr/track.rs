@@ -156,6 +156,7 @@ fn controllers(api: &Api, poses: &[Pose; DEVICES]) -> [HandIn; 2] {
                 return HandIn { present: true, device: Some(device), pose: pose.at, velocity: Some(pose.velocity), ..HandIn::default() };
             }
             let grip = if state.pressed & BUTTON_GRIP != 0 { 1.0 } else { state.axes[2][0].clamp(0.0, 1.0) };
+            let touchpad = touchpad_of(api, device);
             HandIn {
                 present: true,
                 device: Some(device),
@@ -167,9 +168,31 @@ fn controllers(api: &Api, poses: &[Pose; DEVICES]) -> [HandIn; 2] {
                 a: state.pressed & BUTTON_LOWER != 0,
                 b: state.pressed & BUTTON_UPPER != 0,
                 stick_click: state.pressed & BUTTON_STICK != 0,
+                touchpad,
+                touched: state.touched & BUTTON_STICK != 0,
             }
         }
     })
+}
+
+/// Whether the controller numbered `device` has a touchpad where others
+/// have a stick (a Vive wand), asked of SteamVR once for each number.
+fn touchpad_of(api: &Api, device: u32) -> bool {
+    static KNOWN: [std::sync::atomic::AtomicU8; DEVICES] = [const { std::sync::atomic::AtomicU8::new(0) }; DEVICES];
+    let Some(known) = KNOWN.get(device as usize) else {
+        return false;
+    };
+    match known.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let kind = property(api, device, PROPERTY_KIND);
+            let pad = kind.starts_with("vive_controller") || kind == "vive" || property(api, device, PROPERTY_MODEL).starts_with("vr_controller_vive");
+            known.store(if pad { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(device, kind, touchpad = pad, "the headset mode: how a controller's thumb is read");
+            pad
+        }
+    }
 }
 
 /// The trackers worn, as SteamVR has them now.
@@ -203,37 +226,138 @@ fn dead(v: f32) -> f32 {
     if v.abs() < DEAD_ZONE { 0.0 } else { v.clamp(-1.0, 1.0) }
 }
 
-/// The pad as the two controllers (left, right) hold it, without strikes
-/// and without the head.
+/// The pad as the two controllers (left, right) hold it, before what is
+/// worked out over time (a tap or a hold of the left upper button, the
+/// wheel, where the head looks).
+///
+/// Every controller SteamVR knows says the same buttons here: the lower
+/// face button (A on the right, X on the left), the upper one (B, Y), the
+/// grip, the trigger, the stick or touchpad and its click. They are the
+/// title's pad as on a gamepad: left stick and right stick, triggers the
+/// triggers, grips the shoulder buttons. A stick clicked while pushed to a
+/// side is the d-pad that way (the right one; the left one is the left
+/// stick's click), and both sticks clicked are the menu button. A touchpad
+/// (a Vive wand has no lower face button and no stick) is a stick while
+/// the thumb touches it; pressed near its middle it is the lower face
+/// button, pressed near an edge the d-pad that way.
 fn pad_of(hands: &[HandIn; 2]) -> Pad {
     let [left, right] = hands;
     let mut buttons = 0;
-    for (on, bit) in [(left.a, Pad::X), (left.b, Pad::Y), (right.a, Pad::A), (right.b, Pad::B)] {
+    for (on, bit) in [(left.a, Pad::X), (left.b, Pad::Y), (right.a, Pad::A), (right.b, Pad::B), (left.grip > 0.6, Pad::LEFT_SHOULDER), (right.grip > 0.6, Pad::RIGHT_SHOULDER)] {
         if on {
             buttons |= bit;
         }
     }
-    match (left.stick_click, right.stick_click) {
-        (true, true) => buttons |= Pad::MENU,
-        (true, false) => buttons |= Pad::LEFT_STICK,
-        (false, true) => buttons |= Pad::RIGHT_STICK,
-        (false, false) => {}
+    let way = |stick: [f32; 2]| if stick[1].abs() >= stick[0].abs() { if stick[1] > 0.0 { Pad::UP } else { Pad::DOWN } } else if stick[0] > 0.0 { Pad::RIGHT } else { Pad::LEFT };
+    let pushed = |stick: [f32; 2]| stick[0].hypot(stick[1]) > 0.55;
+    // What a click is, hand by hand: (the stick's click, the d-pad, the
+    // lower face button), and whether the stick's push is the d-pad's.
+    let click = |hand: &HandIn, lower: u32, stick_button: u32, dpad_side: bool| -> (u32, bool) {
+        if !hand.stick_click {
+            return (0, false);
+        }
+        if hand.touchpad {
+            return if pushed(hand.stick) { (way(hand.stick), true) } else { (lower, true) };
+        }
+        if dpad_side && pushed(hand.stick) { (way(hand.stick), true) } else { (stick_button, false) }
+    };
+    let ((left_click, left_held), (right_click, right_held)) = (click(left, Pad::X, Pad::LEFT_STICK, false), click(right, Pad::A, Pad::RIGHT_STICK, true));
+    if left.stick_click && right.stick_click && !left.touchpad && !right.touchpad {
+        buttons |= Pad::MENU;
+    } else if left.touchpad && right.touchpad && left.b && right.b {
+        // Both menu buttons of two wands.
+        buttons = (buttons & !(Pad::Y | Pad::B)) | Pad::MENU;
+    } else {
+        buttons |= left_click | right_click;
     }
+    // A touchpad is a stick only while the thumb is on it, and not while it
+    // is pressed for a button.
+    let stick = |hand: &HandIn, held: bool| if held || (hand.touchpad && !hand.touched) { [0.0; 2] } else { hand.stick };
+    let (l, r) = (stick(left, left_held), stick(right, right_held));
     Pad {
         buttons,
         left_trigger: left.trigger,
         right_trigger: right.trigger,
-        left_x: dead(left.stick[0]),
-        left_y: dead(left.stick[1]),
-        right_x: dead(right.stick[0]),
-        right_y: dead(right.stick[1]),
+        left_x: dead(l[0]),
+        left_y: dead(l[1]),
+        right_x: dead(r[0]),
+        right_y: dead(r[1]),
     }
+}
+
+/// What the pad gets from what the hands do over time.
+#[derive(Default)]
+struct Held {
+    /// Since when the left upper button (Y) is down, and until when a tap
+    /// of it is the title's Y.
+    y_since: Option<Instant>,
+    y_until: Option<Instant>,
+    /// The wheel: the hands' angle when both took it, and the wheel's turn
+    /// then (the wheel turns by how far the hands have gone round since).
+    wheel: Option<(f32, f32)>,
+    steer: f32,
+}
+
+/// How long the left upper button is held to be the map (View) rather
+/// than Y.
+const VIEW_HOLD: Duration = Duration::from_millis(600);
+
+/// The pad with what is worked out over time:
+/// - the left upper button tapped is Y (a moment after it is let go), held
+///   for more than 0.6 s the map button (View) while it stays down;
+/// - in a vehicle, both grips held are hands on the wheel: turning them
+///   like a wheel (one up, the other down, round the middle between them,
+///   as seen from the seat) is the left stick's push to that side, a
+///   quarter turn all of it; the grips are not the shoulder buttons then;
+/// - in first person on foot, the left stick moves the character where the
+///   head looks (the title takes it as pushed where its camera looks).
+fn worked_out(mut pad: Pad, hands: &[HandIn; 2], held: &mut Held, now: Instant, in_vehicle: bool, head_yaw: Option<f32>) -> Pad {
+    let y_down = pad.buttons & Pad::Y != 0;
+    pad.buttons &= !Pad::Y;
+    match (y_down, held.y_since) {
+        (true, None) => held.y_since = Some(now),
+        (true, Some(since)) if now - since >= VIEW_HOLD => pad.buttons |= Pad::VIEW,
+        (false, Some(since)) => {
+            if now - since < VIEW_HOLD {
+                held.y_until = Some(now + Duration::from_millis(150));
+            }
+            held.y_since = None;
+        }
+        _ => {}
+    }
+    if held.y_until.is_some_and(|until| now < until) {
+        pad.buttons |= Pad::Y;
+    }
+    let [left, right] = hands;
+    let on_wheel = in_vehicle && left.present && right.present && left.grip > 0.6 && right.grip > 0.6;
+    if on_wheel {
+        let (l, r) = (place(&left.pose), place(&right.pose));
+        // The hands' line as seen from behind: right and up in the room.
+        let angle = (r[1] - l[1]).atan2((r[0] - l[0]).hypot(r[2] - l[2]));
+        let (took, at) = *held.wheel.get_or_insert((angle, held.steer));
+        // The right hand going down turns right.
+        held.steer = (at + (took - angle) / std::f32::consts::FRAC_PI_2).clamp(-1.0, 1.0);
+        pad.left_x = held.steer;
+        pad.buttons &= !(Pad::LEFT_SHOULDER | Pad::RIGHT_SHOULDER);
+    } else {
+        held.wheel = None;
+        // A wheel let go comes back to the middle.
+        held.steer *= 0.8;
+    }
+    if !in_vehicle && let Some(yaw) = head_yaw {
+        let (s, c) = yaw.sin_cos();
+        let (x, y) = (pad.left_x, pad.left_y);
+        pad.left_x = (x * c - y * s).clamp(-1.0, 1.0);
+        pad.left_y = (x * s + y * c).clamp(-1.0, 1.0);
+    }
+    pad
 }
 
 /// The thread's body: never returns.
 pub(super) fn run(api: &'static Api) {
     let emulated = std::env::var_os("VICTORY_VR_EMU").is_some_and(|v| v != "0");
     let reaching = std::env::var("VICTORY_VR_EMU_POSE").is_ok_and(|v| v == "reach");
+    let emu_presses = std::env::var("VICTORY_VR_EMU_PRESS").is_ok_and(|v| v == "1");
     let no_trackers = std::env::var_os("VICTORY_VR_EMU_TRACKERS").is_some_and(|v| v == "0");
     let emulated_model = std::env::var("VICTORY_VR_EMU_MODEL").unwrap_or_else(|_| "vr_controller_vive_1_5".into());
     let strike_speed = number("VICTORY_VR_STRIKE_SPEED", 1.4).max(0.2);
@@ -249,6 +373,10 @@ pub(super) fn run(api: &'static Api) {
     let mut turned: Option<(f32, f32)> = None;
     let mut rates = [0.0f32; 2];
     let mut strikes = 0u64;
+    let mut held = Held::default();
+    // A fist thrown forward presses a button only where asked for: the grips
+    // are the shoulder buttons, and a fist is a grip held.
+    let striking = std::env::var_os("VICTORY_VR_STRIKE").is_some();
     let mut said = began;
     let mut last = began;
     tracing::info!(emulated, mode = ?super::mode(), ?strike, strike_speed, look, "the headset mode: following the head and the hands");
@@ -270,11 +398,19 @@ pub(super) fn run(api: &'static Api) {
             }
         }
         let seconds = (now - began).as_secs_f32();
-        let hands_in = match (emulated, reaching) {
+        let mut hands_in = match (emulated, reaching) {
             (true, true) => emu::reaching(seconds, &head),
             (true, false) => emu::hands(seconds, &head),
             (false, _) => controllers(api, &poses),
         };
+        if emulated && !emu_presses {
+            // Emulated hands are for looking at: what they would press and
+            // push does not reach the title (the character would get on and
+            // off its seat as the hands close).
+            for hand in &mut hands_in {
+                (hand.a, hand.b, hand.stick_click, hand.trigger, hand.stick) = (false, false, false, 0.0, [0.0; 2]);
+            }
+        }
         let worn = match emulated {
             true if no_trackers => Vec::new(),
             true => emu::trackers(&head),
@@ -310,7 +446,7 @@ pub(super) fn run(api: &'static Api) {
         let mode = super::mode();
 
         // The hands, and what they strike.
-        let mut pad = pad_of(&hands_in);
+        let mut pad = worked_out(pad_of(&hands_in), &hands_in, &mut held, now, super::own::in_vehicle(), super::camera::head_yaw());
         let mut views = Views { hands: Default::default(), trackers: worn };
         for ((hand, state), view) in hands_in.iter().zip(&mut state).zip(&mut views.hands) {
             if !hand.present {
@@ -336,7 +472,7 @@ pub(super) fn run(api: &'static Api) {
             let velocity = hand.velocity.or_else(|| state.before.map(|(was, when)| scale(sub(at, was), 1.0 / (now - when).as_secs_f32().max(1e-3))));
             state.before = Some((at, now));
             let thrown = velocity.map_or(0.0, |v| dot(v, forward));
-            if hand.grip > 0.7 && thrown > strike_speed && now >= state.strike_again {
+            if striking && hand.grip > 0.7 && thrown > strike_speed && now >= state.strike_again {
                 state.strike_until = Some(now + STRIKE_HELD);
                 state.strike_again = now + STRIKE_AGAIN;
                 strikes += 1;
@@ -417,13 +553,64 @@ mod tests {
     #[test]
     fn the_controllers_hold_the_pad() {
         let left = HandIn { present: true, stick: [0.05, 0.9], trigger: 0.4, a: true, stick_click: true, ..HandIn::default() };
-        let right = HandIn { present: true, stick: [-0.6, 0.0], b: true, ..HandIn::default() };
+        let right = HandIn { present: true, stick: [-0.6, 0.0], b: true, grip: 1.0, ..HandIn::default() };
         let pad = pad_of(&[left, right]);
-        assert_eq!(pad.buttons, Pad::X | Pad::B | Pad::LEFT_STICK);
+        assert_eq!(pad.buttons, Pad::X | Pad::B | Pad::LEFT_STICK | Pad::RIGHT_SHOULDER);
         // The stick's play is taken out.
         assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.left_trigger), (0.0, 0.9, -0.6, 0.4));
-        // Both sticks pressed are the menu button, and nothing else.
-        let both = pad_of(&[left, HandIn { stick_click: true, ..right }]);
-        assert_eq!(both.buttons, Pad::X | Pad::B | Pad::MENU);
+        // Both sticks pressed are the menu button.
+        let both = pad_of(&[left, HandIn { stick_click: true, stick: [0.0; 2], ..right }]);
+        assert_eq!(both.buttons & Pad::MENU, Pad::MENU);
+        // The right stick clicked while pushed up is the d-pad's up, and
+        // does not turn the camera.
+        let up = pad_of(&[HandIn::default(), HandIn { present: true, stick: [0.1, 0.9], stick_click: true, ..HandIn::default() }]);
+        assert_eq!((up.buttons, up.right_y), (Pad::UP, 0.0));
     }
+
+    #[test]
+    fn a_wand_touchpad_is_a_stick_and_buttons() {
+        let wand = HandIn { present: true, touchpad: true, ..HandIn::default() };
+        // The thumb resting on the pad pushes the stick; off it, nothing.
+        assert_eq!(pad_of(&[HandIn { touched: true, stick: [0.0, 0.8], ..wand }, wand]).left_y, 0.8);
+        assert_eq!(pad_of(&[HandIn { stick: [0.0, 0.8], ..wand }, wand]).left_y, 0.0);
+        // Pressed in the middle: the lower face button; at the edge: the d-pad.
+        assert_eq!(pad_of(&[wand, HandIn { touched: true, stick_click: true, stick: [0.1, -0.1], ..wand }]).buttons, Pad::A);
+        assert_eq!(pad_of(&[HandIn { touched: true, stick_click: true, stick: [-0.9, 0.1], ..wand }, wand]).buttons, Pad::LEFT);
+    }
+
+    #[test]
+    fn y_tapped_is_y_and_held_is_the_map() {
+        let mut held = Held::default();
+        let t = Instant::now();
+        let y = HandIn { present: true, b: true, ..HandIn::default() };
+        let none = [HandIn::default(), HandIn::default()];
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let step = |held: &mut Held, hands: &[HandIn; 2], ms: u64| worked_out(pad_of(hands), hands, held, at(ms), false, None).buttons;
+        assert_eq!(step(&mut held, &[y, HandIn::default()], 0), 0);
+        assert_eq!(step(&mut held, &none, 100), Pad::Y);
+        assert_eq!(step(&mut held, &none, 400), 0);
+        assert_eq!(step(&mut held, &[y, HandIn::default()], 500), 0);
+        assert_eq!(step(&mut held, &[y, HandIn::default()], 1200), Pad::VIEW);
+        assert_eq!(step(&mut held, &none, 1300), 0);
+    }
+
+    #[test]
+    fn the_wheel_turns_with_the_hands_and_the_stick_goes_where_the_head_looks() {
+        let mut held = Held::default();
+        let t = Instant::now();
+        let hand = |x: f32, y: f32| HandIn { present: true, grip: 1.0, pose: super::super::math::from_axes([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [x, y, -0.4]), ..HandIn::default() };
+        let level = [hand(-0.2, 1.0), hand(0.2, 1.0)];
+        assert_eq!(worked_out(pad_of(&level), &level, &mut held, t, true, None).left_x, 0.0);
+        // The right hand down by as much as the two are apart: an eighth of a
+        // turn to the right, half the stick.
+        let turned = [hand(-0.2, 1.2), hand(0.2, 0.8)];
+        let steer = worked_out(pad_of(&turned), &turned, &mut held, t, true, None).left_x;
+        assert!((steer - 0.5).abs() < 0.01, "{steer}");
+        // On foot, the head turned a quarter to the left: the stick pushed
+        // forward is the title's stick pushed to the left.
+        let forward = [HandIn { present: true, stick: [0.0, 1.0], ..HandIn::default() }, HandIn::default()];
+        let pad = worked_out(pad_of(&forward), &forward, &mut Held::default(), t, false, Some(std::f32::consts::FRAC_PI_2));
+        assert!((pad.left_x + 1.0).abs() < 1e-5 && pad.left_y.abs() < 1e-5, "{pad:?}");
+    }
+
 }

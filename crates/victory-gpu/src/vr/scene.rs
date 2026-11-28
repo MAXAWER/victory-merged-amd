@@ -59,6 +59,12 @@
 //! further than 40 cm from where the title's camera stands, the picture
 //! comes after, so that the player never looks past it.
 //!
+//! **First person** ([`super::camera`]): the title's own camera is put at
+//! the character's eyes and turned as the head is, so the title draws what
+//! the player looks at. Such a frame is a relief standing where its head
+//! was when the title drew it, at the title's own scale; the head has moved
+//! on since, and sees it from where it is now.
+//!
 //! The title's projection is not known here, and its field of view changes
 //! from shot to shot: the frame is shown `VICTORY_VR_FOV` degrees high (not
 //! said: a little higher than the headset's own view, so that no edge of it
@@ -767,6 +773,7 @@ impl Renderer {
         // over: no edge of it is in sight while looking ahead.
         let up = tangents.iter().flat_map(|t| [t[2].abs(), t[3].abs()]).fold(0.0f32, f32::max);
         super::view_is(up);
+        super::eyes_are(tangents);
         let most = super::number("VICTORY_VR_EYE_MOST", 2400.0).clamp(512.0, 4096.0) as u32;
         let shrink = (w.max(h) as f32 / most as f32).max(1.0);
         let size = (((w as f32 / shrink) as u32).max(256), ((h as f32 / shrink) as u32).max(256));
@@ -1068,14 +1075,22 @@ pub(super) fn run(api: &'static Api, host: &'static Host) {
         }
     };
     r.load_hands(host);
-    let near = super::number("VICTORY_VR_NEAR", 0.1).clamp(0.001, 10.0);
+    let near = super::number("VICTORY_VR_NEAR", 0.05).clamp(0.001, 10.0);
     let edge = super::number("VICTORY_VR_EDGE", 1.08).max(1.001);
     let farthest = super::number("VICTORY_VR_FARTHEST", 400.0).clamp(10.0, 10_000.0);
     let fade = super::number("VICTORY_VR_FADE", 0.02).clamp(0.0, 0.3);
     let glow = super::number("VICTORY_VR_GLOW", 1.0).clamp(0.0, 2.0);
     let nearest = super::number("VICTORY_VR_NEAREST", 0.3).clamp(0.0, 5.0);
     let skirt = skirt();
-    let parallax = super::number("VICTORY_VR_PARALLAX", 1.0).clamp(0.0, 1.0);
+    // How much of the head's moving shifts the relief against it: none by
+    // default (the frame turns with the head and stands where it is: what
+    // the title's camera did not see is never shown).
+    let parallax = super::number("VICTORY_VR_PARALLAX", 0.0).clamp(0.0, 1.0);
+    // How far apart the eyes that look at the title's frame are, of their
+    // own way apart (`VICTORY_VR_STEREO`: 1 the whole depth, 0 none).
+    let stereo = super::number("VICTORY_VR_STEREO", 0.6).clamp(0.0, 1.0);
+    // How wide a scene of the title's own is shown in first person, degrees.
+    let scene_wide = super::number("VICTORY_VR_SCENE_WIDE", 100.0).clamp(30.0, 150.0).to_radians();
     // The hand on the controller: its fingers lifted by so many degrees, its
     // wrist so far (right, up, back) from the controller's own origin.
     let hand_on = {
@@ -1094,6 +1109,7 @@ pub(super) fn run(api: &'static Api, host: &'static Host) {
     let sway = std::env::var_os("VICTORY_VR_EMU").is_some_and(|v| v != "0") && std::env::var_os("VICTORY_VR_EMU_SWAY").is_none_or(|v| v != "0");
     // `calm`: as a seated player's head moves, not from side to side.
     let calm = std::env::var("VICTORY_VR_EMU_SWAY").is_ok_and(|v| v == "calm");
+    let still = std::env::var("VICTORY_VR_EMU_SWAY").is_ok_and(|v| v == "still");
     let started = Instant::now();
     let mut anchor: Option<M34> = None;
     let mut frames = 0u64;
@@ -1128,7 +1144,8 @@ pub(super) fn run(api: &'static Api, host: &'static Host) {
             // With emulated controllers, a head that moves by itself: a
             // little to the sides and turning, to see the relief's depth.
             let t = started.elapsed().as_secs_f32();
-            let (wide, turned, slow) = if calm { (0.03, 0.07, 0.5) } else { (0.25, 0.12, 1.0) };
+            // (`still`: a head that does not move at all, only looks down or up by the nod.)
+            let (wide, turned, slow) = if still { (0.0, 0.0, 1.0) } else if calm { (0.03, 0.07, 0.5) } else { (0.25, 0.12, 1.0) };
             let yaw = turned * (t * 0.7 * slow).sin();
             let (c, s) = (yaw.cos(), yaw.sin());
             let at = add(place(&head), [wide * (t * 0.9 * slow).sin(), wide.min(0.04) * (t * 1.3 * slow).sin(), 0.0]);
@@ -1148,9 +1165,20 @@ pub(super) fn run(api: &'static Api, host: &'static Host) {
             tracing::info!(?mode, head = ?place(&head), "the headset mode: the view is centred");
         }
         let Some(mut anchor_at) = anchor else { continue };
-        if follows {
+        // In first person the title draws from the head itself: the view
+        // stays where it was centred, and the head is told to the title.
+        let first_person = super::camera::on();
+        if follows && !first_person {
             anchor_at = follow(&anchor_at, &neck, 25f32.to_radians(), 0.4, dt);
             anchor = Some(anchor_at);
+        }
+        let eyes_home = at_place(&anchor_at, sub(place(&anchor_at), turn(&anchor_at, NECK)));
+        super::camera::head_is(first_person.then(|| mul(&inverse(&eyes_home), &head)));
+        if first_person {
+            // The hands in the same room's axes as the head told the title.
+            let body = super::body();
+            let centred = |hand: Option<M34>| hand.map(|h| mul(&inverse(&eyes_home), &h));
+            super::camera::hands_are(body.map_or([None, None], |b| [centred(b.left_hand), centred(b.right_hand)]));
         }
         // The title's camera in the room: at the eyes, less what the neck
         // itself has moved from the anchor.
@@ -1208,7 +1236,7 @@ pub(super) fn run(api: &'static Api, host: &'static Host) {
             // What is held and worn: the meshes of this frame.
             let mut draws: Vec<Draw> = Vec::new();
             for (i, hand) in views.hands.iter().enumerate() {
-                if !hand.present {
+                if !hand.present || held == Held::Own {
                     continue;
                 }
                 let at = match hand.device {
@@ -1310,11 +1338,38 @@ pub(super) fn run(api: &'static Api, host: &'static Host) {
                 list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
                 let eye_at = mul(&head, &r.eye_to_head[eye]);
                 let viewproj = times(&r.projections[eye], &inverse(&eye_at));
+                // The title's frame is looked at by eyes `stereo` of their
+                // own way apart: the gaps the relief opens beside what is
+                // near are that much narrower.
+                let seen_at = {
+                    let mut e = r.eye_to_head[eye];
+                    for row in &mut e {
+                        row[3] *= stereo;
+                    }
+                    mul(&head, &e)
+                };
+                let seen_viewproj = times(&r.projections[eye], &inverse(&seen_at));
                 if let Some(snap) = &snap {
-                    let tan_y = (super::picture(mode) / 2.0).tan();
-                    let aspect = snap.aspect;
-                    let relief = mode != Mode::Cinema && snap.depth.is_some();
+                    // A frame drawn in first person stands where its head
+                    // was, as large as it was drawn: the title's own scale.
+                    let drawn = snap.view.filter(|_| mode != Mode::Cinema && snap.depth.is_some());
+                    // The title's own camera shown (a cut scene, a vehicle) in
+                    // first person: at the title's own size, black around it
+                    // (past its edges the relief would only be made up).
+                    let framed = drawn.is_none() && super::camera::on() && mode == Mode::Relief;
+                    let tan_y = drawn.map_or_else(|| (super::picture(mode) / 2.0).tan(), |d| d.tangents[1]);
+                    // (A scene of the title's own: in the shape the title drew
+                    // it, which in first person is the headset's, not the
+                    // picture's.)
+                    let own = super::hunt::main_lens().filter(|_| framed);
+                    let aspect = drawn.map_or_else(|| own.map_or(snap.aspect, |(sx, sy)| sy / sx), |d| d.tangents[0] / d.tangents[1]);
+                    // A scene of the title's own in first person: a flat screen
+                    // `scene_wide` across in front of where the view was
+                    // centred, black around it.
+                    let relief = mode != Mode::Cinema && snap.depth.is_some() && !framed;
                     let (world, width, distance) = match mode {
+                        _ if framed => (home, 2.0 * flat_distance * (scene_wide / 2.0).tan(), flat_distance),
+                        _ if drawn.is_some() => (at_place(&mul(&eyes_home, &drawn.map_or(IDENTITY, |d| d.head)), place(&head)), flat_width, flat_distance),
                         Mode::Relief if relief => (camera, flat_width, flat_distance),
                         Mode::Relief | Mode::Cinema => (home, flat_width, flat_distance),
                         // Fixed to the head; with no depth, a screen 110
@@ -1324,9 +1379,9 @@ pub(super) fn run(api: &'static Api, host: &'static Host) {
                     // The frame's half size as the camera sees it.
                     let tangents = if relief { [tan_y * aspect, tan_y] } else { [width / 2.0 / distance, width / 2.0 / distance / aspect] };
                     let mut constants = SceneConstants {
-                        viewproj,
-                        world: mul(&inverse(&world), &eye_at),
-                        p0: [tangents[0], tangents[1], near, world_scale],
+                        viewproj: seen_viewproj,
+                        world: mul(&inverse(&world), &seen_at),
+                        p0: [tangents[0], tangents[1], drawn.map_or(near, |d| d.near), world_scale],
                         p3: r.tangents[eye],
                         p4: [0.0, glow * if relief { 1.0 } else { 0.7 }, 0.0, 0.0],
                         ..Default::default()
@@ -1338,14 +1393,16 @@ pub(super) fn run(api: &'static Api, host: &'static Host) {
                     if eye == 0 {
                         stamp(1);
                     }
-                    list.DrawInstanced(3, 1, 0, 0);
+                    if !framed {
+                        list.DrawInstanced(3, 1, 0, 0);
+                    }
                     constants.world = world;
-                    constants.p0 = [tan_y * aspect, tan_y, near, world_scale];
+                    constants.p0 = [tan_y * aspect, tan_y, drawn.map_or(near, |d| d.near), world_scale];
                     constants.p1 = [cells.0 as f32, cells.1 as f32, edge, if relief { 0.0 } else { 1.0 }];
                     constants.p2 = [distance, width, snap.depth.as_ref().map_or(0.0, |(_, kind)| kind.number()), farthest];
                     constants.p4[0] = if relief { fade } else { 0.0 };
                     constants.p4[2] = nearest / world_scale;
-                    constants.p4[3] = if relief { skirt } else { 0.0 };
+                    constants.p4[3] = if relief && !framed { skirt } else { 0.0 };
                     list.SetPipelineState(&r.relief);
                     list.SetGraphicsRoot32BitConstants(0, 48, std::ptr::from_ref(&constants).cast(), 0);
                     list.IASetIndexBuffer(Some(&grid_view));
